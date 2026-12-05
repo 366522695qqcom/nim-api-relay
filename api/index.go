@@ -54,6 +54,43 @@ func upstreamURL() *url.URL {
 	return u
 }
 
+// canonicalAPIPath rewrites common client base-URL mistakes onto the canonical
+// /v1 endpoints. Clients often append "/v1/chat/completions" themselves, so a
+// base URL ending in "/v1" (or a full endpoint URL) produces duplicated path
+// segments that the upstream rejects with 404. Unknown paths are returned
+// unchanged.
+func canonicalAPIPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	for strings.Contains(p, "//") {
+		p = strings.ReplaceAll(p, "//", "/")
+	}
+	if len(p) > 1 {
+		p = strings.TrimRight(p, "/")
+	}
+	lower := strings.ToLower(p)
+	for _, ep := range []string{
+		"/chat/completions",
+		"/messages/count_tokens",
+		"/messages",
+		"/responses",
+		"/models",
+	} {
+		idx := strings.Index(lower, ep)
+		if idx < 0 {
+			continue
+		}
+		if ep == "/models" {
+			// Preserve the model id that follows /models.
+			return "/v1" + p[idx:]
+		}
+		// Drop duplicated prefixes/suffixes such as /v1/chat/completions/v1/chat/completions.
+		return "/v1" + ep
+	}
+	return p
+}
+
 func buildUpstreamURL(target *url.URL, r *http.Request) string {
 	path := r.URL.Path
 	if target.Path != "" && target.Path != "/" {
@@ -285,6 +322,13 @@ func writeBodyTooLarge(w http.ResponseWriter, path string) {
 
 // Handler is the Vercel serverless entry point.
 func Handler(w http.ResponseWriter, r *http.Request) {
+	// Keep the path the client actually requested for diagnostics, then
+	// canonicalize it so common base-URL mistakes (a duplicated /v1, a trailing
+	// slash, or a full endpoint URL the client appends to again) still reach the
+	// right upstream endpoint.
+	originalPath := r.URL.Path
+	r.URL.Path = canonicalAPIPath(originalPath)
+
 	// Non-API paths served locally without hitting the upstream.
 	switch r.URL.Path {
 	case "/", "/index.html":
@@ -330,7 +374,7 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 	// Capture request metadata for the admin stats/logs.
 	entry := requestLog{
 		ip:      clientIP(r),
-		path:    r.URL.Path,
+		path:    originalPath,
 		model:   extractModel(r),
 		keyMask: maskKey(r),
 		start:   time.Now(),
